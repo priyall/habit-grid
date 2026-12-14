@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Food log</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+/* Layout: month grid, day picker under the thumb, monthly counts */
+:root{--bg:#f6f7f4;--card:#fff;--fg:#17201b;--mut:#5d6a62;--line:#dde2dc;--home:#1f7a4d;--office:#2563b8;--ordered:#b45309;--outside:#7e3fae}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#111512;--card:#1a201c;--fg:#e8ede9;--mut:#9aa89f;--line:#2e3731;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#111512;--card:#1a201c;--fg:#e8ede9;--mut:#9aa89f;--line:#2e3731;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,sans-serif}
+main{max-width:440px;margin:0 auto;padding-block:16px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:14px}
+button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation}
+button:disabled{cursor:default}
+button:focus-visible{outline:3px solid var(--fg);outline-offset:2px}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px}
+h1{font-size:20px;margin:0;text-align:center}
+.nav{width:44px;height:44px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+.nav:disabled{opacity:.35}
+.grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}
+.dow{text-align:center;font-size:12px;color:var(--mut)}
+.day{aspect-ratio:1;border-radius:10px;border:1px solid var(--line);background:var(--card);padding:0;font-variant-numeric:tabular-nums}
+.day.on{color:#fff;border-color:transparent;font-weight:700;text-shadow:0 0 3px #0008}
+.day:disabled{opacity:.3}
+.day.today{text-decoration:underline;text-underline-offset:4px}
+.day.sel{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--fg)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px}
+h2{font-size:15px;margin:0 0 10px}
+.choices{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.choice{min-height:52px;border-radius:12px;border:2px solid var(--c);background:transparent;font-weight:600}
+.choice[aria-pressed="true"]{background:var(--c);color:#fff}
+.choice:disabled{opacity:.45}
+.row{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.row span:first-child{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.dot{width:12px;height:12px;border-radius:4px;background:var(--c)}
+.row b{font-variant-numeric:tabular-nums;text-align:right}
+.note{margin:0;color:var(--mut);font-size:13px;min-height:18px}
+.wide{width:100%}
+[hidden]{display:none!important}
+body{margin:0}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <button class="nav" id="prev" aria-label="Previous month">&#8249;</button>
+    <h1 id="title"></h1>
+    <button class="nav" id="next" aria-label="Next month">&#8250;</button>
+  </header>
+  <button class="nav wide" id="signin">Sign in with Google</button>
+  <div class="grid" id="grid"></div>
+  <section class="card">
+    <h2 id="picked"></h2>
+    <div class="choices" id="choices"></div>
+  </section>
+  <p class="note" id="status" role="status"></p>
+  <section class="card">
+    <h2>This month, in days</h2>
+    <div id="stats"></div>
+  </section>
+  <p class="note">Home stands alone. Office, ordered and outside can be combined on one day. Tap a selected option again to clear it.</p>
+  <button class="nav wide" id="signout" hidden>Sign out</button>
+</main>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js";
+import {getAuth,GoogleAuthProvider,signInWithPopup,signOut,onAuthStateChanged} from "https://www.gstatic.com/firebasejs/13.5.0/firebase-auth.js";
+import {getFirestore,doc,setDoc,onSnapshot} from "https://www.gstatic.com/firebasejs/13.5.0/firebase-firestore.js";
+import {firebaseConfig} from "./config.js";
+
+const CATS=[["home","All at home"],["office","Ate in office"],["ordered","Ordered food"],["outside","Ate outside"]];
+const $=id=>document.getElementById(id);
+const pad=n=>String(n).padStart(2,"0");
+let now=new Date(), y=now.getFullYear(), m=now.getMonth(), sel=now.getDate();
+let db=null, auth=null, uid=null, unsub=null, timer=null;
+const months={}; // key -> {days, ready, dirty, saving}
+const key=()=>y+"-"+pad(m+1);
+const cur=()=>months[key()]||(months[key()]={days:{},ready:false,dirty:false,saving:false});
+const status=t=>$("status").textContent=t;
+const picks=d=>{const v=cur().days[d];return Array.isArray(v)?CATS.map(c=>c[0]).filter(k=>v.includes(k)):[]};
+const isNowMonth=()=>y===now.getFullYear()&&m===now.getMonth();
+
+function render(){
+  const total=new Date(y,m+1,0).getDate(), lead=(new Date(y,m,1).getDay()+6)%7;
+  $("title").textContent=new Date(y,m,1).toLocaleDateString("en-IN",{month:"long",year:"numeric"});
+  $("next").disabled=isNowMonth();
+  const g=$("grid");g.textContent="";
+  ["Mo","Tu","We","Th","Fr","Sa","Su"].forEach(d=>{const e=document.createElement("div");e.className="dow";e.textContent=d;g.append(e)});
+  for(let i=0;i<lead;i++)g.append(document.createElement("div"));
+  const counts={home:[],office:[],ordered:[],outside:[]};let blank=0;
+  for(let d=1;d<=total;d++){
+    const p=picks(d), future=isNowMonth()&&d>now.getDate(), b=document.createElement("button");
+    b.className="day"+(p.length?" on":"")+(d===sel?" sel":"")+(isNowMonth()&&d===now.getDate()?" today":"");
+    b.textContent=d;b.disabled=future;
+    b.setAttribute("aria-label",d+": "+(p.map(k=>CATS.find(c=>c[0]===k)[1]).join(", ")||"not logged"));
+    if(p.length)b.style.background="linear-gradient(135deg,"+p.map((k,i)=>`var(--${k}) ${i*100/p.length}% ${(i+1)*100/p.length}%`).join(",")+")";
+    b.onclick=()=>{sel=d;render()};
+    g.append(b);
+    p.forEach(k=>counts[k].push(d));
+    if(!p.length&&!future)blank++;
+  }
+  const date=new Date(y,m,sel), label=date.toLocaleDateString("en-IN",{weekday:"short",day:"numeric",month:"short"});
+  $("picked").textContent=(isNowMonth()&&sel===now.getDate()?"Today, ":"")+label;
+  const box=$("choices");
+  if(!box.children.length)CATS.forEach(([k,n])=>{const b=document.createElement("button");b.className="choice";b.dataset.k=k;b.style.setProperty("--c",`var(--${k})`);b.textContent=n;b.onclick=()=>toggle(k);box.append(b)});
+  [...box.children].forEach(b=>{b.setAttribute("aria-pressed",picks(sel).includes(b.dataset.k));b.disabled=!cur().ready});
+  const s=$("stats");s.textContent="";
+  const row=(c,name,val)=>{const r=document.createElement("div");r.className="row";const a=document.createElement("span"),i=document.createElement("i");i.className="dot";i.style.setProperty("--c",c);a.append(i,name);const v=document.createElement("b");v.textContent=val;r.append(a,v);s.append(r)};
+  CATS.forEach(([k,n])=>row(`var(--${k})`,n,counts[k].length));
+  row("var(--line)","Not logged",blank);
+  if(counts.ordered.length){const p=document.createElement("p");p.className="note";p.textContent="Ordered on: "+counts.ordered.join(", ");s.append(p)}
+}
+
+function toggle(k){
+  const month=cur(); if(!month.ready)return;
+  let p=picks(sel);
+  if(p.includes(k))p=p.filter(x=>x!==k);
+  else p=k==="home"?["home"]:p.filter(x=>x!=="home").concat(k);
+  if(p.length)month.days[sel]=p;else delete month.days[sel];
+  month.dirty=true;render();save(key());
+}
+
+async function save(k){
+  const month=months[k]; if(month.saving)return;
+  month.saving=true;status("Saving...");
+  try{
+    while(month.dirty){month.dirty=false;await setDoc(doc(db,"users",uid,"months",k),{days:month.days})}
+    status("Saved");
+  }catch(e){month.dirty=true;status("Couldn't save. Check your connection, then tap the option again.")}
+  month.saving=false;
+}
+
+function watch(){
+  if(!uid)return;
+  if(unsub)unsub();clearTimeout(timer);
+  const k=key(), month=cur();
+  status(month.ready?"":"Loading your entries...");
+  timer=setTimeout(()=>status("Can't reach your entries yet. Check your connection."),10000);
+  unsub=onSnapshot(doc(db,"users",uid,"months",k),{includeMetadataChanges:true},snap=>{
+    if(snap.metadata.fromCache&&!snap.exists())return;
+    if(!month.saving&&!month.dirty)month.days=snap.exists()?JSON.parse(JSON.stringify(snap.data().days||{})):{};
+    if(!snap.metadata.fromCache){clearTimeout(timer);if(!month.ready){month.ready=true;status("")}}
+    render();
+  },e=>{clearTimeout(timer);status(e.code==="permission-denied"?"This Google account isn't allowed. Check the email in your Firestore rules.":"Couldn't load your entries. Reload to try again.")});
+}
+
+function go(step){
+  const d=new Date(y,m+step,1);y=d.getFullYear();m=d.getMonth();
+  sel=isNowMonth()?now.getDate():1;render();watch();
+}
+$("prev").onclick=()=>go(-1);
+$("next").onclick=()=>go(1);
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden)return;
+  const t=new Date();if(t.toDateString()===now.toDateString())return;
+  now=t;y=t.getFullYear();m=t.getMonth();sel=t.getDate();render();watch();
+});
+render();
+
+if(firebaseConfig.apiKey.startsWith("PASTE")){
+  status("Add your Firebase settings in config.js first.");
+}else{
+  const app=initializeApp(firebaseConfig);
+  auth=getAuth(app);db=getFirestore(app);
+  $("signin").onclick=()=>signInWithPopup(auth,new GoogleAuthProvider()).catch(e=>status("Sign-in failed ("+e.code+"). Open this in Chrome or Safari and try again."));
+  $("signout").onclick=()=>signOut(auth);
+  onAuthStateChanged(auth,user=>{
+    if(unsub){unsub();unsub=null}
+    clearTimeout(timer);
+    for(const k in months)delete months[k];
+    uid=user?user.uid:null;
+    $("signin").hidden=!!user;$("signout").hidden=!user;
+    status(user?"":"Sign in to see and save your entries.");
+    render();watch();
+  });
+}
+</script>
+</body>
+</html>
